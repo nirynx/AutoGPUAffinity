@@ -5,7 +5,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 function main() {
-    $root = Split-Path -Parent $MyInvocation.MyCommand.Path
+    $root = $PSScriptRoot
     Push-Location $root
     try {
         if ($RebuildSubjects) {
