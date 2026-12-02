@@ -1,20 +1,57 @@
-# AutoGpuAffinity
+# AutoGpuAffinity (Modernized v2.0.0)
 
-[![Downloads](https://img.shields.io/github/downloads/valleyofdoom/AutoGpuAffinity/total.svg)](https://github.com/valleyofdoom/AutoGpuAffinity/releases)
-
-<img src="/assets/img/example-output.png" width="1000">
+A modernized, production-ready fork of [valleyofdoom/AutoGpuAffinity](https://github.com/valleyofdoom/AutoGpuAffinity) for benchmarking GPU driver CPU-affinity on Windows 10/11, modern NVIDIA/AMD drivers, and modern multi-core/hybrid CPUs.
 
 > [!IMPORTANT]
 > Changing GPU driver interrupt affinity restarts the display driver between CPU tests. Ensure the Windows `BasicDisplay` driver is enabled (`Start != 4`) and avoid running critical GPU workloads while benchmarking.
 
-## What's Modernized (v2.0.0)
+## Credits
 
-- **Windows 10/11 & Modern Driver Compatibility**: Pure `ctypes` SetupAPI/CfgMgr32 GPU enumeration (filters to physical PCI display adapters, no WMI overhead) and verified driver restarts via `CM_Get_DevNode_Status`.
-- **CPU Topology Awareness**: Detects physical cores, SMT/Hyper-Threading siblings, and Intel hybrid P/E cores via `GetLogicalProcessorInformationEx`.
-- **Reliable Benchmark Subjects**: Rebuilt native `D3D9-benchmark.exe` (`Direct3D9Ex`), `D3D11-benchmark.exe` (`DXGI_SWAP_EFFECT_FLIP_DISCARD`), and `Vulkan-benchmark.exe` (with automatic RTSS/Steam implicit layer mitigation).
-- **PresentMon 2.6.0 Integration**: Targets exact process IDs (`--process_id`) with enlarged circular buffers (`--set_circular_buffer_size 32768`) to prevent high-FPS event overflows, plus backwards compatibility with PresentMon 1.x.
-- **Multi-Trial & Statistical Analysis**: Supports `trials` per CPU, computes Max/Avg/Min FPS, Mean Frametime (ms), FPS STDEV, 1%/0.1% percentiles, 1%/0.1%/0.01% time-weighted lows, and trial-to-trial `CV%`. Exports `summary.csv` and `summary.json`.
-- **Automatic Affinity Recovery**: Snapshots original `Interrupt Management\Affinity Policy` settings to `affinity_backup.json` and automatically restores them on exit, Ctrl+C, or after an interrupted/crashed session.
+- **Original Project & Author**: [valleyofdoom/AutoGpuAffinity](https://github.com/valleyofdoom/AutoGpuAffinity) (GPLv3)
+- **PresentMon**: [GameTechDev/PresentMon](https://github.com/GameTechDev/PresentMon) (MIT — `AutoGpuAffinity/bin/PresentMon/LICENSE.txt`)
+- **liblava**: [liblava/liblava](https://github.com/liblava/liblava) (MIT — `AutoGpuAffinity/bin/liblava/LICENSE.txt`)
+
+## What Changed (v2.0.0)
+
+- **Win32, GPU & Driver Management** (`win32_utils.py`):
+  - Replaced `WMI` and `setupapi.py` with pure `ctypes` `SetupAPI` + `CfgMgr32` (`SetupDiOpenDeviceInfoW`, `SetupDiDestroyDeviceInfoList`, `SetupDiSetClassInstallParamsW`).
+  - Filtered GPU detection to physical `PCI\` display adapters, avoiding virtual/software display adapters.
+  - Fixed `ControlSet001` → `CurrentControlSet` registry path, added >64-CPU affinity mask support, and verified driver restarts via `CM_Get_DevNode_Status` (`DN_STARTED`).
+- **CPU Topology Awareness**:
+  - Added `GetLogicalProcessorInformationEx` detection for physical cores, SMT/Hyper-Threading siblings, and Intel hybrid P/E cores.
+- **Benchmark Subjects** (`AutoGpuAffinity/subjects/`):
+  - Rebuilt `D3D9-benchmark.exe` using `Direct3D9Ex` (fixes `0xC0000005` crash on Windows 11).
+  - Added `D3D11-benchmark.exe` using `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `ALLOW_TEARING`.
+  - Added `Vulkan-benchmark.exe` with `VK_LOADER_LAYERS_DISABLE` mitigation for RTSS/Steam implicit layers.
+  - Replaced `cmd.exe /c start` with direct `subprocess.Popen` + `psutil.Process.cpu_affinity` and early-crash detection.
+- **PresentMon 2.6.0 & Statistics** (`presentmon.py`, `framerate.py`):
+  - Bundled `PresentMon-2.6.0-x64.exe` with `--process_id` targeting and `--set_circular_buffer_size 32768` to prevent high-FPS event overflows (with PresentMon 1.x fallback).
+  - Fixed `file.strip("CPU-.csv")` filename parsing bug, `stdev()` calculation, and empty/zero-frame CSV handling.
+  - Added multi-trial support (`trials`), `CV%` repeatability metrics, and `summary.csv` / `summary.json` export.
+- **Automatic Affinity Recovery**:
+  - Snapshots original `Interrupt Management\Affinity Policy` settings to `affinity_backup.json` and automatically restores them on exit, `Ctrl+C`, or after an interrupted/crashed session.
+
+## Installation
+
+### Option 1: Prebuilt Release (Recommended)
+1. Download `AutoGpuAffinity.zip` from the [Releases](../../releases) page and extract it.
+2. Edit `config.ini` if needed (default: `api=3` for DirectX 11).
+3. Run `AutoGpuAffinity.exe` from an **Administrator** terminal.
+
+### Option 2: Run from Source
+```powershell
+python -m pip install -r requirements.txt
+python .\AutoGpuAffinity\main.py --list-hardware
+python .\AutoGpuAffinity\main.py
+```
+
+### Option 3: Build Standalone Executable
+```powershell
+python -m pip install pyinstaller
+.\build.ps1
+# Or to also recompile the native C++ benchmark subjects (requires g++):
+.\build.ps1 -RebuildSubjects
+```
 
 ## Usage
 
@@ -32,26 +69,9 @@ options:
   --list-hardware           display detected GPUs and CPU topology and exit
 ```
 
-## Running from Source
-
-```powershell
-python -m pip install -r requirements.txt
-python .\AutoGpuAffinity\main.py --list-hardware
-python .\AutoGpuAffinity\main.py
-```
-
-## Building Standalone Executable
-
-```powershell
-.\build.ps1
-# Or to also recompile the native C++ benchmark subjects (requires g++):
-.\build.ps1 -RebuildSubjects
-```
-
-## Analyze Old Sessions
-
+### Analyze Old Sessions
 ```bat
-AutoGpuAffinity --analyze ".\captures\AutoGpuAffinity-170523162424\CSVs\"
+AutoGpuAffinity.exe --analyze ".\captures\AutoGpuAffinity-021226130520\CSVs\"
 ```
 
 ## Optional Integrations
