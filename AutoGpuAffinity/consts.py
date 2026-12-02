@@ -1,1 +1,4 @@
-VERSION = "1.0.0"
+VERSION = "2.0.0"
+BACKUP_FILENAME = "affinity_backup.json"
+LOG_FILENAME = "AutoGpuAffinity.log"
+DEFAULT_CIRCULAR_BUFFER_SIZE = 32768

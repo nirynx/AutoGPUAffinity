@@ -1,40 +1,71 @@
-function Is-Admin() {
-    $currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-    return $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
+param(
+    [switch]$RebuildSubjects
+)
+
+$ErrorActionPreference = "Stop"
 
 function main() {
-    if (-not (Is-Admin)) {
-        Write-Host "error: administrator privileges required"
-        return 1
+    $root = Split-Path -Parent $MyInvocation.MyCommand.Path
+    Push-Location $root
+    try {
+        if ($RebuildSubjects) {
+            if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
+                Write-Error "g++ not found in PATH; cannot rebuild native benchmark subjects"
+                return 1
+            }
+            Write-Host "Rebuilding native benchmark subjects..."
+            & g++ -O2 -static ".\AutoGpuAffinity\subjects\d3d9_benchmark.cpp" -o ".\AutoGpuAffinity\bin\D3D9-benchmark.exe" -ld3d9 -lgdi32 -luser32
+            if ($LASTEXITCODE -ne 0) { throw "Failed to build D3D9-benchmark.exe" }
+            & g++ -O2 -static ".\AutoGpuAffinity\subjects\d3d11_benchmark.cpp" -o ".\AutoGpuAffinity\bin\D3D11-benchmark.exe" -ld3d11 -ldxgi -lgdi32 -luser32 -luuid
+            if ($LASTEXITCODE -ne 0) { throw "Failed to build D3D11-benchmark.exe" }
+            & g++ -O2 -static ".\AutoGpuAffinity\subjects\vulkan_benchmark.cpp" -o ".\AutoGpuAffinity\bin\Vulkan-benchmark.exe" -lgdi32 -luser32
+            if ($LASTEXITCODE -ne 0) { throw "Failed to build Vulkan-benchmark.exe" }
+        }
+
+        if (-not (Get-Command pyinstaller -ErrorAction SilentlyContinue)) {
+            $pyInstallerCheck = & python -m PyInstaller --version 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "PyInstaller is not installed. Run: python -m pip install pyinstaller"
+                return 1
+            }
+            $useModule = $true
+        } else {
+            $useModule = $false
+        }
+
+        if (Test-Path ".\build\") {
+            Remove-Item -Path ".\build\" -Recurse -Force
+        }
+
+        New-Item -ItemType Directory -Path ".\build\AutoGpuAffinity\" -Force | Out-Null
+        New-Item -ItemType Directory -Path ".\build\pyinstaller\" -Force | Out-Null
+
+        $entryPoint = (Resolve-Path ".\AutoGpuAffinity\main.py").Path
+        $srcDir = (Resolve-Path ".\AutoGpuAffinity").Path
+
+        Push-Location ".\build\pyinstaller\"
+        try {
+            $piArgs = @($entryPoint, "--onefile", "--name", "AutoGpuAffinity", "--paths", $srcDir)
+            if ($useModule) {
+                & python -m PyInstaller @piArgs
+            } else {
+                & pyinstaller @piArgs
+            }
+            if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
+        } finally {
+            Pop-Location
+        }
+
+        Copy-Item ".\build\pyinstaller\dist\AutoGpuAffinity.exe" ".\build\AutoGpuAffinity\" -Force
+        Copy-Item ".\AutoGpuAffinity\bin\" ".\build\AutoGpuAffinity\" -Recurse -Force
+        Copy-Item ".\AutoGpuAffinity\config.ini" ".\build\AutoGpuAffinity\" -Force
+
+        Write-Host "Build complete: .\build\AutoGpuAffinity\"
+        return 0
+    } finally {
+        Pop-Location
     }
-
-    if (Test-Path ".\build\") {
-        Remove-Item -Path ".\build\" -Recurse -Force
-    }
-
-    mkdir ".\build\"
-
-    # entrypoint relative to .\build\pyinstaller\
-    $entryPoint = "..\..\AutoGpuAffinity\main.py"
-
-    # create folder structure
-    mkdir ".\build\AutoGpuAffinity\"
-
-    # pack executable
-    mkdir ".\build\pyinstaller\"
-    Push-Location ".\build\pyinstaller\"
-    pyinstaller $entryPoint --onefile --name AutoGpuAffinity
-    Pop-Location
-
-    # create final package
-    Copy-Item ".\build\pyinstaller\dist\AutoGpuAffinity.exe" ".\build\AutoGpuAffinity\"
-    Copy-Item ".\AutoGpuAffinity\bin\" ".\build\AutoGpuAffinity\" -Recurse
-    Copy-Item ".\AutoGpuAffinity\config.ini" ".\build\AutoGpuAffinity\"
-
-    return 0
 }
 
 $_exitCode = main
-Write-Host # new line
 exit $_exitCode

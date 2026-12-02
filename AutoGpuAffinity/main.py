@@ -1,599 +1,633 @@
+from __future__ import annotations
+
 import argparse
 import csv
 import ctypes
 import datetime
+import json
 import logging
 import os
-import shutil
+import re
 import subprocess
 import sys
 import textwrap
 import time
 import traceback
-import winreg
+from dataclasses import asdict
 from typing import NoReturn
 
 import consts
 import framerate
+import presentmon
 import psutil
-import setupapi
-import wmi
+import win32_utils
 from config import Api, Config
 
 LOG_CLI = logging.getLogger("CLI")
 
+_CSV_PATTERN = re.compile(r"^CPU-(\d+)(?:_trial(\d+))?\.csv$", re.IGNORECASE)
+
 
 def start_afterburner(path: str, profile: int) -> None:
-    with subprocess.Popen([path, f"/Profile{profile}", "/Q"]) as process:
-        time.sleep(5)
-        process.kill()
+    try:
+        proc = subprocess.Popen([path, f"/Profile{profile}", "/Q"])
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+    except OSError as exc:
+        LOG_CLI.warning("Failed to launch MSI Afterburner (%s): %s", path, exc)
 
 
-def set_driver_state(hwid: str, state: int) -> int:
-    device_info_handle = setupapi.SetupDiGetClassDevsW(
-        None, ctypes.c_wchar_p(hwid), None, setupapi.DIGCF_ALLCLASSES | setupapi.DIGCF_DEVICEINTERFACE
-    )
-
-    if device_info_handle == -1:
-        LOG_CLI.error(f"SetupDiGetClassDevsW failed: {ctypes.GetLastError()}")
-        return 1
-
-    dev_info_data = setupapi.SP_DEVINFO_DATA()
-    dev_info_data.cbSize = ctypes.sizeof(setupapi.SP_DEVINFO_DATA)
-
-    if not setupapi.SetupDiEnumDeviceInfo(device_info_handle, 0, ctypes.byref(dev_info_data)):
-        LOG_CLI.error(f"SetupDiEnumDeviceInfo failed: {ctypes.GetLastError()}")
-        return 1
-
-    params = setupapi.SP_PROPCHANGE_PARAMS()
-
-    params.ClassInstallHeader.cbSize = ctypes.sizeof(params.ClassInstallHeader)
-    params.ClassInstallHeader.InstallFunction = setupapi.DIF_PROPERTYCHANGE
-    params.StateChange = state
-    params.Scope = setupapi.DICS_FLAG_GLOBAL
-    params.HwProfile = 0
-
-    if not setupapi.SetupDiSetClassInstallParamsA(
-        device_info_handle,
-        ctypes.byref(dev_info_data),
-        ctypes.byref(params.ClassInstallHeader),
-        ctypes.sizeof(params),
-    ):
-        LOG_CLI.error(f"SetupDiSetClassInstallParamsA failed: {ctypes.GetLastError()}")
-        return 1
-
-    if not setupapi.SetupDiCallClassInstaller(
-        setupapi.DIF_PROPERTYCHANGE, device_info_handle, ctypes.byref(dev_info_data)
-    ):
-        LOG_CLI.error(f"SetupDiCallClassInstaller failed: {ctypes.GetLastError()}")
-        return 1
-
-    return 0
-
-
-def restart_driver(hwid: str) -> int:
-    if set_driver_state(hwid, setupapi.DICS_DISABLE) != 0:
-        LOG_CLI.error("failed to disable driver while restarting")
-        return 1
-
-    time.sleep(2)
-
-    if set_driver_state(hwid, setupapi.DICS_ENABLE) != 0:
-        LOG_CLI.error("failed to enable driver while restarting")
-        return 1
-
-    time.sleep(2)
-
-    return 0
-
-
-def apply_affinity(hwids: list[str], cpu: int = -1, apply: bool = True) -> int:
-    for hwid in hwids:
-        policy_path = f"SYSTEM\\ControlSet001\\Enum\\{hwid}\\Device Parameters\\Interrupt Management\\Affinity Policy"
-
-        if apply and cpu > -1:
-            mask = 1 << cpu
-            le_hex = mask.to_bytes(8, "little").rstrip(b"\x00")
-
-            with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, policy_path) as key:
-                winreg.SetValueEx(key, "DevicePolicy", 0, winreg.REG_DWORD, 4)
-                winreg.SetValueEx(
-                    key,
-                    "AssignmentSetOverride",
-                    0,
-                    winreg.REG_BINARY,
-                    le_hex,
-                )
-
-        else:
-            try:
-                with winreg.OpenKey(
-                    winreg.HKEY_LOCAL_MACHINE,
-                    policy_path,
-                    0,
-                    winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY,
-                ) as key:
-                    winreg.DeleteValue(key, "DevicePolicy")
-                    winreg.DeleteValue(key, "AssignmentSetOverride")
-            except FileNotFoundError:
-                LOG_CLI.debug("affinity policy has already been removed for %s", hwid)
-
-        if restart_driver(hwid) != 0:
-            LOG_CLI.error("failed to restart driver")
-            return 1
-
-    return 0
-
-
-def print_table(formatted_results: dict[str, dict[str, str]]):
-    # print table headings
-    print(f"{'CPU':<5}", end="")
-
-    for metric in (
-        "Max",
-        "Avg",
-        "Min",
-        "STDEV",
-        "1 %ile",
-        "0.1 %ile",
-        "0.01 %ile",
-        "0.005 %ile",
-        "1% Low",
-        "0.1% Low",
-        "0.01% Low",
-        "0.005% Low",
-    ):
-        print(f"{metric:<12}", end="")
-
-    print()  # new line
-
-    # print values for each heading
-    for _cpu, _results in formatted_results.items():
-        print(f"{_cpu:<5}", end="")
-        for metric_value in _results.values():
-            # padding needs to be larger to compensate for color chars
-            right_padding = 21 if "[" in metric_value else 12
-            print(f"{metric_value:<{right_padding}}", end="")
-
-        print()  # new line
-
-    print()  # new line
-
-
-def display_results(csv_directory: str, enable_color: bool) -> None:
-    results: dict[str, dict[str, float]] = {}
-
-    # each index represents the rank (e.g. index 0 is 1st)
-    colors: list[str] = [
-        "\x1b[92m",  # Green
-        "\x1b[93m",  # Yellow
+def print_table(formatted_results: dict[str, dict[str, str]], show_cv: bool) -> None:
+    headers = [
+        ("CPU", 5),
+        ("Core", 9),
+        ("Max", 11),
+        ("Avg", 11),
+        ("Min", 11),
+        ("FT(ms)", 9),
+        ("STDEV", 10),
+        ("1 %ile", 11),
+        ("0.1 %ile", 11),
+        ("1% Low", 11),
+        ("0.1% Low", 11),
+        ("0.01% Low", 11),
     ]
+    if show_cv:
+        headers.append(("CV%", 8))
+
+    for title, width in headers:
+        print(f"{title:<{width}}", end="")
+    print()
+    print("-" * sum(w for _, w in headers))
+
+    for cpu_key, row in formatted_results.items():
+        print(f"{cpu_key:<5}", end="")
+        print(f"{row['core']:<9}", end="")
+        metric_keys = [
+            ("maximum", 11),
+            ("average", 11),
+            ("minimum", 11),
+            ("mean_ft", 9),
+            ("stdev", 10),
+            ("percentile1", 11),
+            ("percentile0.1", 11),
+            ("lows1", 11),
+            ("lows0.1", 11),
+            ("lows0.01", 11),
+        ]
+        if show_cv:
+            metric_keys.append(("cv_pct", 8))
+
+        for key, width in metric_keys:
+            val = row[key]
+            # ANSI color codes add 9 invisible characters (\x1b[92m ... \x1b[0m)
+            pad = width + (9 if "\x1b[" in val else 0)
+            print(f"{val:<{pad}}", end="")
+        print()
+    print()
+
+
+def analyze_csv_directory(
+    csv_directory: str,
+    topology: win32_utils.CpuTopology | None = None,
+) -> list[framerate.AggregatedStats]:
+    if not os.path.isdir(csv_directory):
+        raise FileNotFoundError(f"CSV directory not found: {csv_directory}")
+
+    grouped_files: dict[int, list[str]] = {}
+    for filename in os.listdir(csv_directory):
+        match = _CSV_PATTERN.match(filename)
+        if not match:
+            continue
+        cpu = int(match.group(1))
+        grouped_files.setdefault(cpu, []).append(os.path.join(csv_directory, filename))
+
+    if not grouped_files:
+        raise FileNotFoundError(f"No CPU-*.csv files found in {csv_directory}")
+
+    aggregated: list[framerate.AggregatedStats] = []
+    for cpu in sorted(grouped_files):
+        trial_stats: list[framerate.FrameStats] = []
+        for csv_path in sorted(grouped_files[cpu]):
+            try:
+                frametimes = framerate.parse_presentmon_csv(csv_path)
+                trial_stats.append(framerate.Fps(frametimes).to_stats())
+            except ValueError as exc:
+                LOG_CLI.warning("Skipping %s: %s", csv_path, exc)
+        if trial_stats:
+            aggregated.append(framerate.aggregate_trials(cpu, trial_stats))
+
+    if not aggregated:
+        raise ValueError(f"No valid frame data found in {csv_directory}")
+
+    return aggregated
+
+
+def display_results(
+    csv_directory: str,
+    enable_color: bool,
+    topology: win32_utils.CpuTopology | None = None,
+    export_dir: str | None = None,
+) -> None:
+    stats_list = analyze_csv_directory(csv_directory, topology)
+    show_cv = any(s.trials > 1 for s in stats_list)
 
     if enable_color:
-        default = "\x1b[0m"
-        os.system("color")
+        win32_utils.enable_vt100()
+        colors = ["\x1b[92m", "\x1b[93m"]
+        reset = "\x1b[0m"
     else:
-        default = ""
+        colors = []
+        reset = ""
 
-    cpus = sorted([int(file.strip("CPU-.csv")) for file in os.listdir(csv_directory)])
-    num_cpus = len(cpus)
-    # 1 CPUs means no ranking will be done
-    # 2 CPUs means only one metric will be ranked since it can be either or
-    # always leave last place unranked
+    num_cpus = len(stats_list)
+    top_n = (num_cpus - 1) if num_cpus < 3 else len(colors)
 
-    top_n_values = num_cpus - 1 if num_cpus < 3 else len(colors)
+    # Higher is better for FPS metrics; lower is better for frametime/stdev/cv
+    higher_is_better = {
+        "maximum": lambda s: round(s.max_fps, 2),
+        "average": lambda s: round(s.avg_fps, 2),
+        "minimum": lambda s: round(s.min_fps, 2),
+        "mean_ft": lambda s: -round(s.mean_frametime_ms, 3),
+        "stdev": lambda s: -round(s.fps_stdev, 2),
+        "percentile1": lambda s: round(s.p1_fps, 2),
+        "percentile0.1": lambda s: round(s.p01_fps, 2),
+        "lows1": lambda s: round(s.low1_fps, 2),
+        "lows0.1": lambda s: round(s.low01_fps, 2),
+        "lows0.01": lambda s: round(s.low001_fps, 2),
+        "cv_pct": lambda s: -round(s.avg_fps_cv_pct, 2),
+    }
 
-    for cpu in cpus:
-        csv_file = f"CPU-{cpu}.csv"
+    formatted: dict[str, dict[str, str]] = {}
+    for s in stats_list:
+        core_lbl = topology.core_label(s.cpu) if topology else f"CPU{s.cpu}"
+        formatted[str(s.cpu)] = {"core": core_lbl}
 
-        frametimes: list[float] = []
+    for metric, extractor in higher_is_better.items():
+        scores = {str(s.cpu): extractor(s) for s in stats_list}
+        ranked = list(dict.fromkeys(sorted(scores.values(), reverse=True)))[:top_n] if top_n > 0 else []
 
-        with open(f"{csv_directory}\\{csv_file}", encoding="utf-8") as file:
-            for row in csv.DictReader(file):
-                # convert key names to lowercase because column names changed in a newer version of PresentMon
-                row_lower = {key.lower(): value for key, value in row.items()}
-
-                if (ms_between_presents := row_lower.get("msbetweenpresents")) is not None:
-                    frametimes.append(float(ms_between_presents))
-
-        fps = framerate.Fps(frametimes)
-
-        # results of current CPU in results dict
-        results[str(cpu)] = {
-            "maximum": round(fps.maximum(), 2),
-            "average": round(fps.average(), 2),
-            "minimum": round(fps.minimum(), 2),
-            # negate positive value so that highest negative value will be the lowest absolute value
-            "stdev": round(-fps.stdev(), 2),
-            **{
-                f"{metric}{value}": round(getattr(fps, metric)(value), 2)
-                for metric in ("percentile", "lows")
-                for value in (1, 0.1, 0.01, 0.005)
-            },
-        }
-
-    formatted_results: dict[str, dict[str, str]] = {cpu: {} for cpu in results}
-
-    # analyze best values for each metric
-    for metric in (
-        "maximum",
-        "average",
-        "minimum",
-        "stdev",
-        # "percentile1", "percentile0.1" etc
-        *(tuple(f"{metric}{value}" for metric in ("percentile", "lows") for value in (1, 0.1, 0.01, 0.005))),
-    ):
-        # set of all values within the metric
-        values = {_results[metric] for _results in results.values()}
-
-        # create ordered list without duplicates of top n values
-        top_values = list(dict.fromkeys(sorted(values, reverse=True)[:top_n_values]))
-
-        for _cpu, _results in results.items():
-            metric_value = _results[metric]
-
-            # abs is for negative values such as stdev
-            # :.2f is for .00 numerical formatting
-            new_value = f"{abs(metric_value):.2f}"
-
-            # determine rank of value
-            if enable_color:
+        for s in stats_list:
+            cpu_key = str(s.cpu)
+            raw_val = abs(scores[cpu_key])
+            text_val = f"{raw_val:.3f}" if metric == "mean_ft" else f"{raw_val:.2f}"
+            if enable_color and ranked:
                 try:
-                    nth_best = top_values.index(metric_value)
-                    color = colors[nth_best]
-                    new_value = f"{color}{new_value}{default}"
+                    rank_idx = ranked.index(scores[cpu_key])
+                    text_val = f"{colors[rank_idx]}{text_val}{reset}"
                 except ValueError:
-                    # don't highlight value as top n by leaving it unmodified
                     pass
+            formatted[cpu_key][metric] = text_val
 
-            formatted_results[_cpu][metric] = new_value
+    print_table(formatted, show_cv=show_cv)
 
-    os.system("<nul set /p=\x1b[8;50;1000t")
-
-    print_table(formatted_results)
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        "--version",
-        action="version",
-        version=f"AutoGpuAffinity v{consts.VERSION}",
-    )
-    parser.add_argument(
-        "--config",
-        metavar="<config>",
-        type=str,
-        help="path to config file",
-    )
-    parser.add_argument(
-        "--analyze",
-        metavar="<csv directory>",
-        type=str,
-        help="analyze csv files from a previous benchmark",
-    )
-    parser.add_argument(
-        "--apply-affinity",
-        metavar="<cpu>",
-        type=int,
-        help="assign a single core affinity to graphics drivers",
-    )
-
-    return parser.parse_args()
+    if export_dir:
+        _export_summary(export_dir, stats_list)
 
 
-def is_admin() -> bool:
-    return ctypes.windll.shell32.IsUserAnAdmin()
+def _export_summary(export_dir: str, stats_list: list[framerate.AggregatedStats]) -> None:
+    os.makedirs(export_dir, exist_ok=True)
+    summary_json = os.path.join(export_dir, "summary.json")
+    summary_csv = os.path.join(export_dir, "summary.csv")
+
+    with open(summary_json, "w", encoding="utf-8") as f:
+        json.dump([asdict(s) for s in stats_list], f, indent=2)
+
+    fieldnames = list(asdict(stats_list[0]).keys())
+    with open(summary_csv, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for s in stats_list:
+            writer.writerow(asdict(s))
+
+    LOG_CLI.info("Saved summary reports: %s and %s", summary_csv, summary_json)
 
 
 def kill_processes(*targets: str) -> None:
-    targets_set = set(targets)
+    targets_lower = {t.lower() for t in targets if t}
+    for proc in psutil.process_iter(["name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if name in targets_lower:
+                proc.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
 
-    for process in psutil.process_iter():
-        if process.name().lower() in targets_set:
-            process.kill()
+
+def _select_gpus(all_gpus: list[win32_utils.GpuDevice], gpu_index: int) -> list[win32_utils.GpuDevice]:
+    if not all_gpus:
+        return []
+    if gpu_index < 0:
+        return all_gpus
+    matched = [g for g in all_gpus if g.index == gpu_index]
+    return matched
+
+
+def _resolve_subject_binary(cfg: Config) -> tuple[str, list[str], dict[str, str]]:
+    env = os.environ.copy()
+    subject_args = [
+        f"--fullscreen={int(cfg.liblava.fullscreen)}",
+        f"--width={cfg.liblava.x_resolution}",
+        f"--height={cfg.liblava.y_resolution}",
+        f"--fps_cap={cfg.liblava.fps_cap}",
+        f"--triple_buffering={int(cfg.liblava.triple_buffering)}",
+    ]
+
+    if cfg.settings.api == Api.VULKAN:
+        if cfg.settings.disable_implicit_vulkan_layers:
+            # Prevent outdated RTSS / Steam / EOS overlay layers from stalling Vulkan
+            env["VK_LOADER_LAYERS_DISABLE"] = (
+                "VK_LAYER_RTSS,VK_LAYER_VALVE_steam_overlay,VK_LAYER_VALVE_steam_fossilize"
+            )
+        if cfg.settings.vulkan_backend == "liblava" and os.path.exists("bin\\liblava\\lava-triangle.exe"):
+            return "bin\\liblava\\lava-triangle.exe", subject_args, env
+        return "bin\\Vulkan-benchmark.exe", subject_args, env
+
+    if cfg.settings.api == Api.D3D9:
+        return "bin\\D3D9-benchmark.exe", subject_args, env
+
+    return "bin\\D3D11-benchmark.exe", subject_args, env
+
+
+def _launch_subject(
+    bin_path: str,
+    subject_args: list[str],
+    env: dict[str, str],
+    cpu: int,
+    sync_affinity: bool,
+) -> subprocess.Popen[bytes]:
+    abs_bin = os.path.abspath(bin_path)
+    cwd = os.path.dirname(abs_bin)
+    proc = subprocess.Popen(
+        [abs_bin, *subject_args],
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if sync_affinity:
+        try:
+            psutil.Process(proc.pid).cpu_affinity([cpu])
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError) as exc:
+            LOG_CLI.warning("Could not set subject process affinity to CPU %d: %s", cpu, exc)
+    return proc
+
+
+def _terminate_subject(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_xperf_stop(xperf_path: str) -> None:
+    try:
+        subprocess.run(
+            [xperf_path, "-stop"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        # 2147946601 (0x80071069) = ERROR_WMI_INSTANCE_NOT_FOUND (no active kernel logger)
+        if exc.returncode != 2147946601:
+            raise
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="AutoGpuAffinity",
+        description="GPU driver CPU-affinity benchmarking utility for Windows 10/11",
+    )
+    parser.add_argument("--version", action="version", version=f"AutoGpuAffinity v{consts.VERSION}")
+    parser.add_argument("--config", metavar="<config>", type=str, help="path to config file")
+    parser.add_argument("--analyze", metavar="<csv directory>", type=str, help="analyze csv files from a previous benchmark")
+    parser.add_argument("--apply-affinity", metavar="<cpu>", type=int, help="assign a single core affinity to graphics drivers")
+    parser.add_argument("--restore-affinity", action="store_true", help="restore graphics driver affinity from backup or reset to Windows default")
+    parser.add_argument("--list-hardware", action="store_true", help="display detected GPUs and CPU topology and exit")
+    return parser.parse_args()
 
 
 def main() -> int:
-    logging.basicConfig(format="[%(name)s] %(levelname)s: %(message)s", level=logging.INFO)
-
-    print(
-        f"AutoGpuAffinity Version {consts.VERSION} - GPLv3\nGitHub - https://github.com/valleyofdoom\n",
+    logging.basicConfig(
+        format="[%(name)s] %(levelname)s: %(message)s",
+        level=logging.INFO,
     )
 
-    if not is_admin():
-        LOG_CLI.error("administrator privileges required")
-        return 1
+    print(f"AutoGpuAffinity Version {consts.VERSION} - GPLv3\nGitHub - https://github.com/valleyofdoom\n")
 
-    full_program_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(__file__)
+    full_program_dir = (
+        os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+    )
     os.chdir(full_program_dir)
 
     args = parse_args()
-
     winver = sys.getwindowsversion()
-
-    hwids_gpu: list[str] = [gpu.PnPDeviceID for gpu in wmi.WMI().Win32_VideoController()]
-
-    if not hwids_gpu:
-        LOG_CLI.error("no graphics cards found")
-        return 1
-
-    cpu_count = os.cpu_count()
-    if cpu_count is None:
-        LOG_CLI.error("failed to get CPU cores count")
-        return 1
-
-    cpu_count -= 1  # adjust for zero-based indexing
+    enable_color = winver.major >= 10
+    topology = win32_utils.detect_cpu_topology()
 
     if args.analyze:
-        display_results(args.analyze, winver.major >= 10)
+        display_results(args.analyze, enable_color, topology=topology)
         return 0
 
-    bd_start = None
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_LOCAL_MACHINE,
-            "SYSTEM\\CurrentControlSet\\Services\\BasicDisplay",
-            0,
-            winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
-        ) as key:
-            bd_start = winreg.QueryValueEx(key, "Start")[0]
-    except FileNotFoundError:
-        pass
+    if args.list_hardware:
+        gpus = win32_utils.detect_gpus()
+        print(f"CPU: {topology.name} ({topology.physical_cores}C / {topology.logical_cores}T, hybrid={topology.has_hybrid_cores})")
+        for gpu in gpus:
+            print(f"GPU [{gpu.index}]: {gpu.name} ({gpu.vendor}) | Driver {gpu.driver_version} | {gpu.pnp_device_id}")
+        return 0
 
+    if not win32_utils.is_admin():
+        LOG_CLI.error("Administrator privileges required")
+        return 1
+
+    all_gpus = win32_utils.detect_gpus()
+    if not all_gpus:
+        LOG_CLI.error("No physical PCI graphics cards found")
+        return 1
+
+    backup_path = os.path.join(full_program_dir, consts.BACKUP_FILENAME)
+
+    # Automatic recovery if a previous run crashed before restoring affinity
+    if (stale_backup := win32_utils.load_affinity_backup(backup_path)) is not None:
+        LOG_CLI.warning("Found affinity backup from an interrupted session; restoring original GPU affinity...")
+        if win32_utils.restore_affinity(list(stale_backup.keys()), stale_backup):
+            win32_utils.clear_affinity_backup(backup_path)
+            LOG_CLI.info("Original GPU affinity restored successfully")
+        else:
+            LOG_CLI.error("Failed to restore affinity from %s", backup_path)
+            return 1
+
+        if args.restore_affinity:
+            return 0
+
+    if args.restore_affinity:
+        hwids = [g.pnp_device_id for g in all_gpus]
+        if not win32_utils.restore_affinity(hwids, None):
+            LOG_CLI.error("Failed to reset GPU affinity to Windows default")
+            return 1
+        LOG_CLI.info("Reset GPU driver affinity to Windows default")
+        return 0
+
+    max_cpu_index = topology.logical_cores - 1
+
+    bd_start = win32_utils.get_basic_display_start_type()
     if bd_start is None:
-        LOG_CLI.error("unable to get BasicDisplay start type")
+        LOG_CLI.error("Unable to query BasicDisplay driver start type")
         return 1
-
     if bd_start == 4:
-        LOG_CLI.error(
-            "enable the BasicDisplay driver to prevent issues with restarting the GPU driver",
-        )
+        LOG_CLI.error("BasicDisplay driver is disabled (Start=4). Enable it to prevent GPU driver restart failures.")
         return 1
 
-    if args.apply_affinity:
-        if not 0 <= args.apply_affinity <= cpu_count:
-            LOG_CLI.error("invalid affinity specified %d", args.apply_affinity)
+    if args.apply_affinity is not None:
+        if not (0 <= args.apply_affinity <= max_cpu_index):
+            LOG_CLI.error("Invalid CPU index %d (valid range: 0..%d)", args.apply_affinity, max_cpu_index)
             return 1
-
-        if apply_affinity(hwids_gpu, args.apply_affinity) != 0:
-            LOG_CLI.error(f"failed to apply affinity to CPU {args.apply_affinity}")
+        hwids = [g.pnp_device_id for g in all_gpus]
+        if not win32_utils.apply_affinity(hwids, args.apply_affinity):
+            LOG_CLI.error("Failed to apply affinity to CPU %d", args.apply_affinity)
             return 1
-
-        LOG_CLI.info("set gpu driver affinity to: CPU %d", args.apply_affinity)
+        LOG_CLI.info("Set GPU driver affinity to CPU %d (%s)", args.apply_affinity, topology.core_label(args.apply_affinity))
         return 0
-
-    presentmon_version = "1.10.0" if winver.major >= 10 and winver.product_type != 3 else "1.6.0"
-    presentmon_binary = f"PresentMon-{presentmon_version}-x64.exe"
 
     config_path = args.config if args.config is not None else "config.ini"
-
     try:
         cfg = Config(config_path)
-    except FileNotFoundError as e:
-        LOG_CLI.exception(e)
+    except (FileNotFoundError, ValueError) as exc:
+        LOG_CLI.error("%s", exc)
         return 1
 
-    if cfg.validate_config() != 0:
-        LOG_CLI.error("failed to validate config")
+    if cfg.validate_config(max_cpu_index=max_cpu_index) != 0:
+        LOG_CLI.error("Configuration validation failed")
         return 1
 
-    api_binpaths: dict[Api, str] = {
-        Api.LIBLAVA: "bin\\liblava\\lava-triangle.exe",
-        Api.D3D9: "bin\\D3D9-benchmark.exe",
-    }
+    target_gpus = _select_gpus(all_gpus, cfg.settings.gpu_index)
+    if not target_gpus:
+        LOG_CLI.error("Configured gpu_index=%d matched no detected GPU", cfg.settings.gpu_index)
+        return 1
+    hwids_gpu = [g.pnp_device_id for g in target_gpus]
 
-    api_binpath = api_binpaths[cfg.settings.api]
+    try:
+        pm = presentmon.detect_presentmon()
+    except FileNotFoundError as exc:
+        LOG_CLI.error("%s", exc)
+        return 1
+
+    api_binpath, subject_args, subject_env = _resolve_subject_binary(cfg)
+    if not os.path.exists(api_binpath):
+        LOG_CLI.error("Benchmark binary not found: %s", api_binpath)
+        return 1
     api_binname = os.path.basename(api_binpath)
 
-    if cfg.settings.custom_cpus:
-        # remove duplicates and sort
-        benchmark_cpus = sorted(set(cfg.settings.custom_cpus))
+    benchmark_cpus = (
+        sorted(set(cfg.settings.custom_cpus))
+        if cfg.settings.custom_cpus
+        else list(range(topology.logical_cores))
+    )
 
-        if not all(0 <= cpu <= cpu_count for cpu in benchmark_cpus):
-            LOG_CLI.error("invalid cpus in custom_cpus array")
-            return 1
-    else:
-        benchmark_cpus = list(range(cpu_count + 1))
+    session_directory = os.path.join("captures", f"AutoGpuAffinity-{time.strftime('%d%m%y%H%M%S')}")
+    os.makedirs(os.path.join(session_directory, "CSVs"), exist_ok=True)
+    if cfg.xperf.enabled:
+        os.makedirs(os.path.join(session_directory, "xperf"), exist_ok=True)
 
-    session_directory = f"captures\\AutoGpuAffinity-{time.strftime('%d%m%y%H%M%S')}"
+    file_handler = logging.FileHandler(os.path.join(session_directory, consts.LOG_FILENAME), encoding="utf-8")
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s"))
+    logging.getLogger().addHandler(file_handler)
 
-    estimated_time_seconds = (
-        10
-        + cfg.settings.cache_duration
-        + cfg.settings.benchmark_duration
-        + (5 if cfg.msi_afterburner.profile > 0 else 0)
-    ) * len(benchmark_cpus)
-
-    estimated_time = datetime.timedelta(seconds=estimated_time_seconds)
+    per_trial_sec = 4 + cfg.settings.cache_duration + cfg.settings.benchmark_duration
+    per_cpu_sec = 5 + (5 if cfg.msi_afterburner.profile > 0 else 0) + (per_trial_sec * cfg.settings.trials)
+    estimated_time = datetime.timedelta(seconds=per_cpu_sec * len(benchmark_cpus))
     finish_time = datetime.datetime.now() + estimated_time
 
+    gpu_summary = ", ".join(f"{g.name} ({g.driver_version})" for g in target_gpus)
     print(
         textwrap.dedent(
-            f"""        Session Directory        {session_directory}
-        Cache Duration           {cfg.settings.cache_duration}
-        Benchmark Duration       {cfg.settings.benchmark_duration}
-        Benchmark CPUs           {"All" if not cfg.settings.custom_cpus else ",".join([str(cpu) for cpu in benchmark_cpus])}
-        Subject                  {os.path.splitext(api_binname)[0]}
+            f"""        CPU                      {topology.name} ({topology.physical_cores}C / {topology.logical_cores}T)
+        Target GPU(s)            {gpu_summary}
+        PresentMon               v{pm.version} ({os.path.basename(pm.path)})
+        Session Directory        {session_directory}
+        Warm-up / Trial Time     {cfg.settings.cache_duration}s / {cfg.settings.benchmark_duration}s x {cfg.settings.trials} trial(s)
+        Benchmark CPUs           {"All" if not cfg.settings.custom_cpus else ",".join(str(c) for c in benchmark_cpus)}
+        Subject                  {os.path.splitext(api_binname)[0]} ({cfg.settings.api.name})
         Estimated Time           {estimated_time}
         Estimated End Time       {finish_time.strftime("%H:%M:%S")}
         Load Afterburner         {cfg.msi_afterburner.profile > 0}
         DPC/ISR Logging          {cfg.xperf.enabled}
-        Save ETLs                {cfg.xperf.save_etls}
         Sync Affinity            {cfg.settings.sync_driver_affinity}
-        """,
-        ),
+        """
+        )
     )
 
     if not cfg.settings.skip_confirmation:
-        input("press enter to start benchmarking...")
+        input("Press Enter to start benchmarking...")
 
-    subject_args: list[str] = []
-
-    if cfg.settings.api == Api.LIBLAVA:
-        subject_args = [
-            f"--fullscreen={int(cfg.liblava.fullscreen)}",
-            f"--width={cfg.liblava.x_resolution}",
-            f"--height={cfg.liblava.y_resolution}",
-            f"--fps_cap={cfg.liblava.fps_cap}",
-            f"--triple_buffering={int(cfg.liblava.triple_buffering)}",
-        ]
-
-    # this will create all of the required folders
-    os.makedirs(f"{session_directory}\\CSVs", exist_ok=True)
-
-    # stop any existing trace sessions and processes
     if cfg.xperf.enabled:
-        os.mkdir(f"{session_directory}\\xperf")
+        _run_xperf_stop(cfg.xperf.location)
 
-        try:
-            subprocess.run(
-                [cfg.xperf.location, "-stop"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-        except subprocess.CalledProcessError as e:
-            # ignore if already stopped
-            if e.returncode != 2147946601:
-                LOG_CLI.exception(e)
-                raise
+    presentmon.terminate_existing_sessions(pm)
+    kill_processes("xperf.exe", api_binname)
 
-    kill_processes("xperf.exe", api_binname, presentmon_binary)
+    # Snapshot original affinity and guarantee restoration on exit/interrupt
+    original_backup = win32_utils.snapshot_affinity(hwids_gpu)
+    win32_utils.save_affinity_backup(original_backup, backup_path)
+    restored = False
 
-    for cpu in benchmark_cpus:
-        LOG_CLI.info("benchmarking CPU %d", cpu)
+    def _safe_restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        LOG_CLI.info("Restoring original GPU driver affinity...")
+        if win32_utils.restore_affinity(hwids_gpu, original_backup):
+            win32_utils.clear_affinity_backup(backup_path)
+            LOG_CLI.info("Original GPU driver affinity restored")
+        else:
+            LOG_CLI.error("Failed to restore GPU driver affinity; backup retained at %s", backup_path)
 
-        if apply_affinity(hwids_gpu, cpu) != 0:
-            LOG_CLI.error(f"failed to apply affinity to CPU {cpu}")
-            return 1
+    def _ctrl_handler(_ctrl_type: int) -> bool:
+        kill_processes("xperf.exe", api_binname)
+        _safe_restore()
+        return False
 
-        time.sleep(5)
+    win32_utils.install_console_ctrl_handler(_ctrl_handler)
 
-        if (profile := cfg.msi_afterburner.profile) > 0:
-            start_afterburner(cfg.msi_afterburner.location, profile)
+    try:
+        for cpu in benchmark_cpus:
+            LOG_CLI.info("Benchmarking CPU %d (%s)", cpu, topology.core_label(cpu))
 
-        affinity_args: list[str] = []
-        if cfg.settings.sync_driver_affinity:
-            affinity_args.extend(["/affinity", hex(1 << cpu)])
-
-        subprocess.run(
-            ["start", "", *affinity_args, api_binpath, *subject_args],
-            shell=True,
-            check=True,
-        )
-
-        # 5s offset to allow subject to launch
-        time.sleep(5 + cfg.settings.cache_duration)
-
-        if cfg.xperf.enabled:
-            subprocess.run(
-                [cfg.xperf.location, "-on", "base+interrupt+dpc"],
-                check=True,
-            )
-
-        subprocess.run(
-            [
-                f"bin\\PresentMon\\{presentmon_binary}",
-                "-stop_existing_session",
-                "-no_top",
-                "-timed",
-                str(cfg.settings.benchmark_duration),
-                "-process_name",
-                api_binname,
-                "-output_file",
-                f"{session_directory}\\CSVs\\CPU-{cpu}.csv",
-                "-terminate_after_timed",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
-
-        if not os.path.exists(f"{session_directory}\\CSVs\\CPU-{cpu}.csv"):
-            LOG_CLI.error(
-                "csv log unsuccessful, this may be due to a missing dependency or windows component",
-            )
-            shutil.rmtree(session_directory)
-            if apply_affinity(hwids_gpu, apply=False) != 0:
-                LOG_CLI.error("failed to reset affinity")
+            if not win32_utils.apply_affinity(hwids_gpu, cpu):
+                LOG_CLI.error("Failed to apply GPU driver affinity to CPU %d", cpu)
                 return 1
 
-            return 1
+            if (profile := cfg.msi_afterburner.profile) > 0:
+                start_afterburner(cfg.msi_afterburner.location, profile)
 
-        if cfg.xperf.enabled:
-            subprocess.run(
-                [
-                    cfg.xperf.location,
-                    "-d",
-                    f"{session_directory}\\xperf\\CPU-{cpu}.etl",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
+            for trial in range(1, cfg.settings.trials + 1):
+                if cfg.settings.trials > 1:
+                    LOG_CLI.info("  Trial %d/%d", trial, cfg.settings.trials)
 
-            try:
-                subprocess.run(
-                    [
-                        cfg.xperf.location,
-                        "-quiet",
-                        "-i",
-                        f"{session_directory}\\xperf\\CPU-{cpu}.etl",
-                        "-o",
-                        f"{session_directory}\\xperf\\CPU-{cpu}.txt",
-                        "-a",
-                        "dpcisr",
-                    ],
-                    check=True,
+                csv_name = f"CPU-{cpu}.csv" if cfg.settings.trials == 1 else f"CPU-{cpu}_trial{trial}.csv"
+                csv_path = os.path.join(session_directory, "CSVs", csv_name)
+
+                proc = _launch_subject(
+                    api_binpath,
+                    subject_args,
+                    subject_env,
+                    cpu=cpu,
+                    sync_affinity=cfg.settings.sync_driver_affinity,
                 )
-            except subprocess.CalledProcessError:
-                LOG_CLI.error("unable to generate dpcisr report")
-                shutil.rmtree(session_directory)
-                if apply_affinity(hwids_gpu, apply=False) != 0:
-                    LOG_CLI.error("failed to reset affinity")
-                    return 1  # return 1 after anyway
-                return 1
 
-            if not cfg.xperf.save_etls:
-                os.remove(f"{session_directory}\\xperf\\CPU-{cpu}.etl")
+                try:
+                    # Wait for startup + warm-up while monitoring for early crashes
+                    warmup_total = 1.5 + cfg.settings.cache_duration
+                    deadline = time.monotonic() + warmup_total
+                    while time.monotonic() < deadline:
+                        if (rc := proc.poll()) is not None:
+                            stderr_out = (proc.stderr.read() if proc.stderr else b"").decode(errors="ignore").strip()
+                            LOG_CLI.error(
+                                "Benchmark subject '%s' exited early (code %d) during warm-up: %s",
+                                api_binname,
+                                rc,
+                                stderr_out or "no stderr",
+                            )
+                            return 1
+                        time.sleep(0.25)
 
-        kill_processes("xperf.exe", api_binname, presentmon_binary)
+                    if cfg.xperf.enabled:
+                        subprocess.run(
+                            [cfg.xperf.location, "-on", "base+interrupt+dpc"],
+                            check=True,
+                        )
 
-    # cleanup
-    if apply_affinity(hwids_gpu, apply=False) != 0:
-        LOG_CLI.error("failed to reset affinity")
-        return 1
+                    ok, err_msg = presentmon.capture_frames(
+                        pm=pm,
+                        duration_sec=cfg.settings.benchmark_duration,
+                        output_csv=csv_path,
+                        process_id=proc.pid,
+                        process_name=api_binname,
+                    )
+                    if not ok:
+                        LOG_CLI.error("CPU %d trial %d failed: %s", cpu, trial, err_msg)
+                        return 1
 
-    if os.path.exists("C:\\kernel.etl"):
-        os.remove("C:\\kernel.etl")
+                    if cfg.xperf.enabled:
+                        suffix = f"CPU-{cpu}" if cfg.settings.trials == 1 else f"CPU-{cpu}_trial{trial}"
+                        etl_path = os.path.join(session_directory, "xperf", f"{suffix}.etl")
+                        txt_path = os.path.join(session_directory, "xperf", f"{suffix}.txt")
+                        subprocess.run(
+                            [cfg.xperf.location, "-d", etl_path],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=True,
+                        )
+                        try:
+                            subprocess.run(
+                                [cfg.xperf.location, "-quiet", "-i", etl_path, "-o", txt_path, "-a", "dpcisr"],
+                                check=True,
+                            )
+                        except subprocess.CalledProcessError:
+                            LOG_CLI.warning("Unable to generate dpcisr report for %s (preserving CSV results)", suffix)
+                        if not cfg.xperf.save_etls and os.path.exists(etl_path):
+                            os.remove(etl_path)
+                finally:
+                    _terminate_subject(proc)
+                    if cfg.xperf.enabled:
+                        _run_xperf_stop(cfg.xperf.location)
+    finally:
+        kill_processes("xperf.exe", api_binname)
+        presentmon.terminate_existing_sessions(pm)
+        _safe_restore()
+        if os.path.exists("C:\\kernel.etl"):
+            try:
+                os.remove("C:\\kernel.etl")
+            except OSError:
+                pass
+        logging.getLogger().removeHandler(file_handler)
+        file_handler.close()
 
-    print()  # new line
-    display_results(f"{session_directory}\\CSVs", winver.major >= 10)
-
+    print()
+    display_results(
+        os.path.join(session_directory, "CSVs"),
+        enable_color=enable_color,
+        topology=topology,
+        export_dir=session_directory,
+    )
     return 0
 
 
 def _main() -> NoReturn:
     exit_code = 0
-
+    is_system_exit = False
     try:
         exit_code = main()
+    except SystemExit as exc:
+        is_system_exit = True
+        exit_code = int(exc.code) if isinstance(exc.code, int) else 0
     except KeyboardInterrupt:
-        sys.exit(1)
+        print("\nInterrupted by user.")
+        exit_code = 130
     except Exception:
         print(traceback.format_exc())
         exit_code = 1
     finally:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        process_array = (ctypes.c_uint * 1)()
-        num_processes = kernel32.GetConsoleProcessList(process_array, 1)
-
-        # only pause if script was ran by double-clicking
-        if num_processes < 3:
-            input("press enter to exit")
-
+        if not is_system_exit:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            process_array = (ctypes.c_uint * 1)()
+            num_processes = kernel32.GetConsoleProcessList(process_array, 1)
+            if num_processes < 3:
+                input("Press Enter to exit...")
         sys.exit(exit_code)
 
 
